@@ -12,7 +12,7 @@ const imageOrderingMigration = await readFile(new URL('../supabase/migrations/20
 test('storefront wires secure auth, catalog provenance, persistent cart, checkout, and repairs', () => {
   for (const integration of [
     "import { supabase, supabaseAuthState, supabaseConfiguration }",
-    "import { canCheckoutCart, canPurchaseVariant, resolveCatalogDisplay }",
+    "import { canCheckoutCart, canPurchaseVariant, createPurchasableCartItem, isSupabaseUuid, resolveCatalogDisplay }",
     "import { loadAndMergeAuthenticatedCart, syncAuthenticatedCartItem }",
     "import {\n  loadArcadiaOrderItems,\n  placeArcadiaOrder,\n  sendArcadiaOrderNotification,\n  uploadArcadiaPaymentProof\n}",
     "import { repairStatusErrorMessage, submitRepairRequest }",
@@ -26,6 +26,15 @@ test('storefront wires secure auth, catalog provenance, persistent cart, checkou
   assert.doesNotMatch(app, /\.from\(["']repair_requests["']\)\s*\.insert\(/)
   assert.match(app, /canCheckoutCart\(cart,\s*products\)/)
   assert.match(app, /canPurchaseVariant\(product,\s*variant\)/)
+  assert.match(app, /normalizeWishlistIds\(savedWishlist, products\)/)
+  assert.match(app, /loadAndMergeWishlist\(supabase, user\.id, wishlist, products\)/)
+  assert.match(app, /setWishlistProduct\(supabase, supabaseAuthUser\.id/)
+})
+
+test('storefront handles zero-review products and empty deals without dead controls', () => {
+  assert.match(app, /rating-unavailable.*No reviews yet/)
+  assert.match(app, /dealGrid\.innerHTML = deals \|\| '<p class="deal-empty">No current offers are available\.<\/p>'/)
+  assert.doesNotMatch(app, /class="secondary-btn review-btn"/)
 })
 
 test('admin inventory reads the live master color mappings used to validate variants', () => {

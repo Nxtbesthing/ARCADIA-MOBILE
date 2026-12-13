@@ -1188,6 +1188,10 @@ main {
   font-size: 0.8rem;
 }
 
+.rating-unavailable {
+  color: var(--subtle);
+}
+
 .stars {
   letter-spacing: 0.08em;
   color: #101010;
@@ -1275,6 +1279,14 @@ main {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 20px;
+}
+
+.deal-empty {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 18px 0;
+  color: var(--subtle);
+  text-align: center;
 }
 
 .deal-card {

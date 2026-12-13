@@ -1,4 +1,5 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { loadOwnedOrderAndItems } from "./order-data.js";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -58,21 +59,14 @@ Deno.serve(async (request) => {
     return Response.json({ error: "A valid order is required." }, { status: 400, headers: corsHeaders });
   }
 
-  const { data: order, error: orderError } = await supabase.from("orders")
-    .select("id,user_id,order_number,status,payment_status,payment_method,subtotal,discount_total,delivery_fee,grand_total,delivery_method,delivery_state,delivery_city,delivery_address,customer_name,customer_phone,customer_email,created_at")
-    .eq("user_id", userResult.user.id)
-    .maybeSingle();
-  if (orderError || !order) {
+  const notificationData = await loadOwnedOrderAndItems(supabase, orderId, userResult.user.id);
+  if (notificationData.status === "not_found") {
     return Response.json({ error: "Order could not be found." }, { status: 404, headers: corsHeaders });
   }
-
-  const { data: items, error: itemsError } = await supabase.from("order_items")
-    .select("product_name,variant_description,sku,quantity,unit_price,discount_amount,final_unit_price,line_total,warranty")
-    .eq("order_id", orderId)
-    .order("created_at");
-  if (itemsError || !items?.length) {
+  if (notificationData.status === "items_unavailable") {
     return Response.json({ error: "Order details could not be loaded." }, { status: 500, headers: corsHeaders });
   }
+  const { order, items } = notificationData;
 
   const itemRows = items.map((item) => `
     <tr>

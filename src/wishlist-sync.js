@@ -1,5 +1,11 @@
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
+export function normalizeWishlistIds(ids, products) {
+  if (!Array.isArray(ids)) return []
+  const productIds = new Set(products.map((product) => String(product.id)))
+  return [...new Set(ids.map(String))].filter((id) => productIds.has(id))
+}
+
 function validLiveProductIds(ids, products) {
   const liveIds = new Set(
     products

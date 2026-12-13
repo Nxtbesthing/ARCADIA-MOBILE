@@ -3,8 +3,10 @@ import { renderSupabaseInventory } from './src/admin-inventory.js'
 import { fetchStorefrontCatalog } from './src/storefront-data.js'
 import { listPublishedAnnouncements } from './src/announcements.js'
 import { restoreAuthSession } from './src/auth-state.js'
-import { canCheckoutCart, canPurchaseVariant, createPurchasableCartItem, resolveCatalogDisplay } from './src/catalog-state.js'
+import { escapeHtml } from './src/html-escape.js'
+import { canCheckoutCart, canPurchaseVariant, createPurchasableCartItem, isSupabaseUuid, resolveCatalogDisplay } from './src/catalog-state.js'
 import { loadAndMergeAuthenticatedCart, syncAuthenticatedCartItem } from './src/cart-sync.js'
+import { loadAndMergeWishlist, normalizeWishlistIds, setWishlistProduct } from './src/wishlist-sync.js'
 import {
   loadArcadiaOrderItems,
   placeArcadiaOrder,
@@ -551,15 +553,6 @@ if ("scrollRestoration" in window.history) {
   window.history.scrollRestoration = "manual";
 }
 
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
-}
-
 function getOptimizedImageUrl(url, width = 900, quality = 80) {
   if (!url || typeof url !== "string") return "";
 
@@ -582,11 +575,12 @@ function getOptimizedImageUrl(url, width = 900, quality = 80) {
 function createResponsiveImageMarkup(src, alt, { width = 800, height = 600, loading = "lazy", fetchPriority = "", sizes = "" } = {}) {
   const safeAlt = escapeHtml(alt || "Product image");
   const normalizedSrc = getOptimizedImageUrl(src, width);
+  const safeSrc = escapeHtml(normalizedSrc);
   const fetchPriorityAttr = fetchPriority ? ` fetchpriority="${fetchPriority}"` : "";
   const sizesAttr = sizes ? ` sizes="${sizes}"` : "";
   const effectiveHeight = height || Math.round(width * 0.75);
 
-  return `<img src="${normalizedSrc}" alt="${safeAlt}" width="${width}" height="${effectiveHeight}" loading="${loading}" decoding="async"${fetchPriorityAttr}${sizesAttr} />`;
+  return `<img src="${safeSrc}" alt="${safeAlt}" width="${width}" height="${effectiveHeight}" loading="${loading}" decoding="async"${fetchPriorityAttr}${sizesAttr} />`;
 }
 
 function enhancePasswordInputs(container) {
@@ -1263,8 +1257,8 @@ function renderDeals() {
             ${createResponsiveImageMarkup(product.images[0], product.name, { width: 560, height: 420, loading: "lazy" })}
           </div>
           <div class="deal-body">
-            <span class="deal-brand">${product.brand}</span>
-            <h3>${product.name}</h3>
+            <span class="deal-brand">${escapeHtml(product.brand)}</span>
+            <h3>${escapeHtml(product.name)}</h3>
             <div class="deal-pricing">
               <span class="old-price">${formatCurrency(product.originalPrice)}</span>
               <span class="new-price">${formatCurrency(product.finalPrice)}</span>
@@ -1276,7 +1270,7 @@ function renderDeals() {
     )
     .join("");
 
-  dealGrid.innerHTML = deals;
+  dealGrid.innerHTML = deals || '<p class="deal-empty">No current offers are available.</p>';
 }
 
 function renderProducts() {
@@ -1309,9 +1303,8 @@ function renderProducts() {
             <span class="product-brand">${escapeHtml(product.brand)}</span>
             <h3>${escapeHtml(product.name)}</h3>
             <div class="rating-line">
-              <span class="stars">★★★★★</span>
-              <span class="rating-score">${product.rating}</span>
-              <span class="reviews-count">(${product.reviews})</span>
+              ${Number(product.reviews) > 0 ? `<span class="stars">★★★★★</span><span class="rating-score">${escapeHtml(product.rating)}</span>` : '<span class="rating-unavailable">No reviews yet</span>'}
+              <span class="reviews-count">(${Number(product.reviews) || 0} ${Number(product.reviews) === 1 ? "review" : "reviews"})</span>
             </div>
             <div class="product-price-row">
               <div>
@@ -1367,9 +1360,7 @@ function saveWishlistToStorage() {
 function loadWishlistFromStorage() {
   try {
     const savedWishlist = JSON.parse(localStorage.getItem(WISHLIST_STORAGE_KEY) || "[]");
-    wishlist = Array.isArray(savedWishlist)
-      ? savedWishlist.map(Number).filter((id) => products.some((product) => product.id === id))
-      : [];
+    wishlist = normalizeWishlistIds(savedWishlist, products);
   } catch (error) {
     wishlist = [];
   }
@@ -1379,17 +1370,33 @@ function isInWishlist(productId) {
   return wishlist.some((id) => String(id) === String(productId));
 }
 
-function toggleWishlist(productId) {
-  wishlist = isInWishlist(productId)
+async function toggleWishlist(productId) {
+  const product = products.find((entry) => String(entry.id) === String(productId));
+  const wasSaved = isInWishlist(productId);
+  const previousWishlist = wishlist;
+  wishlist = wasSaved
     ? wishlist.filter((id) => String(id) !== String(productId))
     : [...wishlist, productId];
 
-  saveWishlistToStorage();
+  if (!supabaseAuthUser) saveWishlistToStorage();
   updateWishlistCount();
   renderProducts();
 
   if (window.location.hash === "#wishlist") {
     renderWishlistPage();
+  }
+
+  if (!supabaseAuthUser || !supabase || !product
+    || product.catalogSource !== "supabase" || product.previewOnly || !isSupabaseUuid(String(product.id))) return;
+
+  try {
+    await setWishlistProduct(supabase, supabaseAuthUser.id, String(product.id), !wasSaved);
+  } catch (error) {
+    wishlist = previousWishlist;
+    updateWishlistCount();
+    renderProducts();
+    if (window.location.hash === "#wishlist") renderWishlistPage();
+    console.error("Could not sync this wishlist change to the account.", error.code || error.message || error);
   }
 }
 
@@ -1435,6 +1442,7 @@ async function activateCustomerSession(user) {
 
   customerActivationUserId = user.id;
   customerActivation = (async () => {
+    loadWishlistFromStorage();
     const { data: profile, error } = await supabase.from("profiles")
       .select("full_name,phone")
       .eq("id", user.id)
@@ -1447,6 +1455,11 @@ async function activateCustomerSession(user) {
     };
     await refreshCustomerRecords();
     await loadAuthenticatedCart();
+    wishlist = await loadAndMergeWishlist(supabase, user.id, wishlist, products);
+    wishlist = normalizeWishlistIds(wishlist, products);
+    updateWishlistCount();
+    renderProducts();
+    if (window.location.hash === "#wishlist") renderWishlistPage();
     customerLoadedUserId = user.id;
     if (window.location.hash === "#account") renderAccountPage();
   })();
@@ -1506,6 +1519,9 @@ function renderAccountPage() {
       customer = null;
       customerOrders = [];
       customerRepairs = [];
+      loadWishlistFromStorage();
+      updateWishlistCount();
+      renderProducts();
       loadCartFromStorage();
       updateCart();
       syncAdminButtonState();
@@ -1996,7 +2012,7 @@ function renderCheckoutPage() {
         <aside class="order-summary">
           <h2>Order summary</h2>
           <div class="summary-products">
-            ${cart.map((item) => `<div class="summary-product"><span>${item.name} <small>${[item.storage, item.color].filter((value) => value && value !== "N/A").join(" / ")} × ${item.quantity}${item.warranty && item.warranty !== "No Warranty" ? ` · ${item.warranty} warranty` : ""}</small></span><strong>${formatCurrency(item.price * item.quantity)}</strong></div>`).join("")}
+            ${cart.map((item) => `<div class="summary-product"><span>${escapeHtml(item.name)} <small>${[item.storage, item.color].filter((value) => value && value !== "N/A").map((value) => escapeHtml(value)).join(" / ")} × ${item.quantity}${item.warranty && item.warranty !== "No Warranty" ? ` · ${escapeHtml(item.warranty)} warranty` : ""}</small></span><strong>${formatCurrency(item.price * item.quantity)}</strong></div>`).join("")}
           </div>
           <div class="checkout-summary-row"><span>Subtotal</span><strong>${formatCurrency(subtotal)}</strong></div>
           <div class="checkout-summary-row"><span>Delivery</span><strong id="checkoutDelivery">${formatCurrency(delivery)}</strong></div>
@@ -2043,6 +2059,28 @@ function renderCheckoutPage() {
       message.append(" ", link);
       return;
     }
+    // TEMP checkout diagnostic: remove after collecting the failing cart state.
+    const checkoutItemDiagnostics = cart.map((item) => {
+      const product = products.find((entry) => String(entry.id) === String(item?.id));
+      const variant = product?.variants?.find((entry) => String(entry.id) === String(item?.variantId));
+      return {
+        productId: item?.id,
+        variantId: item?.variantId,
+        matchesCurrentLiveProductAndVariant: Boolean(product && variant),
+        cartItemProvenanceAndUuidPass: canPurchaseVariant(item, {
+          id: item?.variantId,
+          catalogSource: item?.catalogSource,
+          previewOnly: item?.previewOnly
+        }),
+        liveProductVariantProvenanceAndUuidPass: canPurchaseVariant(product, variant)
+      };
+    });
+    console.info("[TEMP checkout diagnostic]", {
+      supabaseClientExists: Boolean(supabase),
+      cartEmpty: cart.length === 0,
+      items: checkoutItemDiagnostics,
+      canCheckoutCart: canCheckoutCart(cart, products)
+    });
     if (!supabase || !canCheckoutCart(cart, products)) {
       message.textContent = "Your cart contains products that are not available for purchase. Refresh the catalog and try again.";
       return;
@@ -2140,14 +2178,14 @@ function renderWishlistPage() {
           <article class="wishlist-item">
             ${createResponsiveImageMarkup(product.images[0], product.name, { width: 160, height: 160, loading: "lazy" })}
             <div class="wishlist-item-info">
-              <span class="product-brand">${product.brand}</span>
-              <h2>${product.name}</h2>
+              <span class="product-brand">${escapeHtml(product.brand)}</span>
+              <h2>${escapeHtml(product.name)}</h2>
               <strong>${formatCurrency(product.finalPrice)}${product.discountPercentage > 0 ? ` <s>${formatCurrency(product.originalPrice)}</s>` : ""}</strong>
               ${product.warranty && product.warranty !== "No Warranty" ? `<small>Warranty: ${escapeHtml(product.warranty)}</small>` : ""}
             </div>
             <div class="wishlist-item-actions">
-              <button class="primary-btn wishlist-cart-btn" type="button" data-id="${product.id}">ADD TO CART</button>
-              <button class="wishlist-remove-btn" type="button" data-id="${product.id}">REMOVE</button>
+              <button class="primary-btn wishlist-cart-btn" type="button" data-id="${escapeHtml(product.id)}">ADD TO CART</button>
+              <button class="wishlist-remove-btn" type="button" data-id="${escapeHtml(product.id)}">REMOVE</button>
             </div>
           </article>
         `).join("")}</div>`}
@@ -2194,7 +2232,7 @@ function renderProductDetail(product, variantId = selectedDetailVariantId) {
   const storageValues = [...new Set(visibleVariants.map((entry) => entry.storage).filter(Boolean))];
   const colorValues = [...new Set(visibleVariants.filter((entry) => entry.storage === variant.storage).map((entry) => entry.color).filter(Boolean))];
   const thumbs = variantImages.map((image, index) => `
-    <button class="thumb-btn ${index === 0 ? "active" : ""}" type="button" data-image="${image}" aria-label="View image ${index + 1}">
+    <button class="thumb-btn ${index === 0 ? "active" : ""}" type="button" data-image="${escapeHtml(image)}" aria-label="View image ${index + 1}">
       ${createResponsiveImageMarkup(image, `${product.name} view ${index + 1}`, { width: 180, height: 160, loading: "lazy" })}
     </button>
   `).join("");
@@ -2212,12 +2250,11 @@ function renderProductDetail(product, variantId = selectedDetailVariantId) {
         </div>
 
         <div class="detail-info">
-          <p class="detail-brand">${product.brand}</p>
-          <h1>${product.name}</h1>
+          <p class="detail-brand">${escapeHtml(product.brand)}</p>
+          <h1>${escapeHtml(product.name)}</h1>
           <div class="detail-rating">
-            <span>★★★★★</span>
-            <strong>${product.rating}</strong>
-            <small>(${product.reviews} reviews)</small>
+            ${Number(product.reviews) > 0 ? `<span>★★★★★</span><strong>${escapeHtml(product.rating)}</strong>` : '<span class="rating-unavailable">No reviews yet</span>'}
+            <small>(${Number(product.reviews) || 0} ${Number(product.reviews) === 1 ? "review" : "reviews"})</small>
           </div>
 
           <div class="detail-price-block">
@@ -2277,26 +2314,25 @@ function renderProductDetail(product, variantId = selectedDetailVariantId) {
       <div class="detail-content-grid">
         <section class="detail-panel">
           <h2>Description</h2>
-          <p>${product.description}</p>
+          <p>${escapeHtml(product.description)}</p>
         </section>
 
         <section class="detail-panel">
           <h2>Specifications</h2>
           <ul class="spec-list">
-            ${product.specifications.map((spec) => `<li>${spec}</li>`).join("")}
+            ${product.specifications.map((spec) => `<li>${escapeHtml(spec)}</li>`).join("")}
           </ul>
         </section>
 
         <section class="detail-panel">
           <h2>Warranty</h2>
-          <p>Coverage: ${product.warranty}. Arcadia Mobile provides verified support for all purchases and repair-related services.</p>
+          <p>Coverage: ${escapeHtml(product.warranty)}. Arcadia Mobile provides verified support for all purchases and repair-related services.</p>
         </section>
 
         <section class="detail-panel">
           <h2>Reviews</h2>
           <div class="review-box">
             <p><strong>${product.rating}/5</strong> from ${product.reviews} verified customer reviews.</p>
-            <button type="button" class="secondary-btn review-btn">Leave a review</button>
           </div>
         </section>
       </div>
@@ -2631,18 +2667,18 @@ function updateCart() {
       (item) => `
         <div class="cart-item">
           <div class="cart-item-copy">
-            <strong>${item.name}</strong>
-            <span>${[item.storage, item.color, item.condition].filter((value) => value && value !== "N/A").join(" / ")}</span>
+            <strong>${escapeHtml(item.name)}</strong>
+            <span>${[item.storage, item.color, item.condition].filter((value) => value && value !== "N/A").map((value) => escapeHtml(value)).join(" / ")}</span>
             <span>${formatCurrency(item.finalPrice ?? item.price)}${item.discountPercentage > 0 ? ` · ${getDiscountLabel(item)}` : ""}</span>
             ${item.warranty && item.warranty !== "No Warranty" ? `<span>Warranty: ${escapeHtml(item.warranty)}</span>` : ""}
           </div>
           <div class="cart-item-actions">
             <div class="cart-qty-box">
-              <button type="button" class="qty-adjust" data-action="decrease" data-id="${item.id}" data-variant-id="${item.variantId}">−</button>
+              <button type="button" class="qty-adjust" data-action="decrease" data-id="${escapeHtml(item.id)}" data-variant-id="${escapeHtml(item.variantId)}">−</button>
               <span>${item.quantity}</span>
-              <button type="button" class="qty-adjust" data-action="increase" data-id="${item.id}" data-variant-id="${item.variantId}">+</button>
+              <button type="button" class="qty-adjust" data-action="increase" data-id="${escapeHtml(item.id)}" data-variant-id="${escapeHtml(item.variantId)}">+</button>
             </div>
-            <button class="remove-item" type="button" data-id="${item.id}" data-variant-id="${item.variantId}">Remove</button>
+            <button class="remove-item" type="button" data-id="${escapeHtml(item.id)}" data-variant-id="${escapeHtml(item.variantId)}">Remove</button>
           </div>
         </div>
       `
@@ -2764,6 +2800,9 @@ async function initializeApp() {
           customer = null;
           customerOrders = [];
           customerRepairs = [];
+          loadWishlistFromStorage();
+          updateWishlistCount();
+          renderProducts();
           loadCartFromStorage();
           updateCart();
           if (window.location.hash === "#account") renderAccountPage();
