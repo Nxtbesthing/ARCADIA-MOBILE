@@ -29,37 +29,24 @@ export async function syncAuthenticatedCartItem(client, userId, item, remove = f
   if (error) throw error
 }
 
-export async function loadAndMergeAuthenticatedCart(client, userId, guestItems, products) {
+export async function loadAuthenticatedCart(client, userId, products) {
   const { data, error } = await client.from('carts')
     .select('product_id,variant_id,quantity')
     .eq('user_id', userId)
     .limit(100)
   if (error) throw error
 
-  const quantities = new Map()
-  for (const item of data || []) {
-    const quantity = Number(item.quantity)
-    if (Number.isFinite(quantity) && quantity > 0) {
-      quantities.set(`${item.product_id}:${item.variant_id}`, quantity)
-    }
-  }
-  for (const item of guestItems || []) {
-    if (!isPurchasableItem(item)) continue
-    const key = `${item.id}:${item.variantId}`
-    quantities.set(key, (quantities.get(key) || 0) + Number(item.quantity || 0))
-  }
-
-  const merged = []
-  for (const [key, quantity] of quantities) {
-    const [productId, variantId] = key.split(':')
-    const product = products.find((entry) => String(entry.id) === productId)
-    const variant = product?.variants?.find((entry) => String(entry.id) === variantId)
-    const stock = Number(variant?.stock)
-    if (!product || !variant || !Number.isFinite(stock) || stock <= 0 || !isPurchasableItem({ ...product, ...variant, variantId })) continue
+  const cart = []
+  for (const row of data || []) {
+    const quantity = Number(row.quantity)
+    if (!Number.isFinite(quantity) || quantity <= 0) continue
+    const product = products.find((entry) => String(entry.id) === String(row.product_id))
+    const variant = product?.variants?.find((entry) => String(entry.id) === String(row.variant_id))
+    if (!product || !variant) continue
     const item = createPurchasableCartItem(product, variant, quantity)
     if (!item) continue
-    merged.push(item)
-    await syncAuthenticatedCartItem(client, userId, item)
+    cart.push(item)
+    if (item.quantity < quantity) await syncAuthenticatedCartItem(client, userId, item)
   }
-  return merged
+  return cart
 }

@@ -13,7 +13,7 @@ import {
   SIGNUP_RESEND_COOLDOWN_SECONDS
 } from './src/success-notification-state.js'
 import { canCheckoutCart, canPurchaseVariant, createPurchasableCartItem, isSupabaseUuid, resolveCatalogDisplay } from './src/catalog-state.js'
-import { loadAndMergeAuthenticatedCart, syncAuthenticatedCartItem } from './src/cart-sync.js'
+import { loadAuthenticatedCart as loadAuthenticatedCartFromSupabase, syncAuthenticatedCartItem } from './src/cart-sync.js'
 import { loadAndMergeWishlist, normalizeWishlistIds, setWishlistProduct } from './src/wishlist-sync.js'
 import {
   loadArcadiaOrderItems,
@@ -327,7 +327,7 @@ let detailQuantity = 1;
 let selectedDetailVariantId = null;
 let activeSuccessModal = null;
 
-const CART_STORAGE_KEY = "arcadia-cart";
+const GUEST_CART_STORAGE_KEY = "arcadia-guest-cart";
 const WISHLIST_STORAGE_KEY = "arcadia-wishlist";
 const CUSTOMER_STORAGE_KEY = "arcadia-customer";
 const PRODUCT_STORAGE_KEY = "arcadia-admin-products";
@@ -1563,18 +1563,19 @@ function loadCustomerFromStorage() {
   syncAdminButtonState();
 }
 
-async function refreshCustomerRecords() {
-  if (!supabase || !supabaseAuthUser) {
+async function refreshCustomerRecords(userId = supabaseAuthUser?.id) {
+  if (!supabase || !userId) {
     customerOrders = [];
     customerRepairs = [];
     return;
   }
   const [orders, repairs] = await Promise.all([
-    supabase.from("orders").select("id,order_number,status,payment_status,grand_total,created_at").eq("user_id", supabaseAuthUser.id).order("created_at", { ascending: false }).limit(25),
-    supabase.from("repair_requests").select("id,ticket_number,device,problem,status,created_at").eq("user_id", supabaseAuthUser.id).order("created_at", { ascending: false }).limit(25)
+    supabase.from("orders").select("id,order_number,status,payment_status,grand_total,created_at").eq("user_id", userId).order("created_at", { ascending: false }).limit(25),
+    supabase.from("repair_requests").select("id,ticket_number,device,problem,status,created_at").eq("user_id", userId).order("created_at", { ascending: false }).limit(25)
   ]);
   if (orders.error) throw orders.error;
   if (repairs.error) throw repairs.error;
+  if (supabaseAuthUser?.id !== userId) return;
   customerOrders = orders.data || [];
   customerRepairs = repairs.data || [];
 }
@@ -1584,6 +1585,14 @@ async function activateCustomerSession(user) {
   if (customerLoadedUserId === user.id) return;
   if (customerActivationUserId === user.id && customerActivation) return customerActivation;
 
+  customerLoadedUserId = null;
+  customer = null;
+  customerOrders = [];
+  customerRepairs = [];
+  cart = [];
+  updateCart();
+  updateWishlistCount();
+  renderProducts();
   customerActivationUserId = user.id;
   customerActivation = (async () => {
     loadWishlistFromStorage();
@@ -1592,18 +1601,21 @@ async function activateCustomerSession(user) {
       .eq("id", user.id)
       .maybeSingle();
     if (error) throw error;
+    if (supabaseAuthUser?.id !== user.id) return;
     customer = {
       fullName: profile?.full_name || user.user_metadata?.full_name || user.email?.split("@")[0] || "",
       email: user.email || "",
       phone: profile?.phone || user.user_metadata?.phone || "Phone not added"
     };
-    await refreshCustomerRecords();
-    await loadAuthenticatedCart();
-    wishlist = await loadAndMergeWishlist(supabase, user.id, wishlist, products);
-    wishlist = normalizeWishlistIds(wishlist, products);
+    await refreshCustomerRecords(user.id);
+    await loadAuthenticatedCartForUser(user.id);
+    const accountWishlist = await loadAndMergeWishlist(supabase, user.id, wishlist, products);
+    if (supabaseAuthUser?.id !== user.id) return;
+    wishlist = normalizeWishlistIds(accountWishlist, products);
     updateWishlistCount();
     renderProducts();
     if (window.location.hash === "#wishlist") renderWishlistPage();
+    if (supabaseAuthUser?.id !== user.id) return;
     customerLoadedUserId = user.id;
     if (window.location.hash === "#account") renderAccountPage();
   })();
@@ -1611,8 +1623,10 @@ async function activateCustomerSession(user) {
   try {
     await customerActivation;
   } finally {
-    customerActivation = null;
-    customerActivationUserId = null;
+    if (customerActivationUserId === user.id) {
+      customerActivation = null;
+      customerActivationUserId = null;
+    }
   }
 }
 
@@ -2716,7 +2730,8 @@ function handleHashRouting() {
 }
 
 function saveCartToStorage() {
-  localStorage.setItem(CART_STORAGE_KEY, JSON.stringify(cart));
+  if (supabaseAuthUser) return;
+  localStorage.setItem(GUEST_CART_STORAGE_KEY, JSON.stringify(cart));
 }
 
 async function syncSupabaseCartItem(item, remove = false) {
@@ -2728,16 +2743,21 @@ async function syncSupabaseCartItem(item, remove = false) {
   }
 }
 
-async function loadAuthenticatedCart() {
-  if (!supabase || !supabaseAuthUser) return;
-  cart = await loadAndMergeAuthenticatedCart(supabase, supabaseAuthUser.id, cart, products);
-  saveCartToStorage();
+async function loadAuthenticatedCartForUser(userId = supabaseAuthUser?.id) {
+  if (!supabase || !userId) return;
+  const accountCart = await loadAuthenticatedCartFromSupabase(supabase, userId, products);
+  if (supabaseAuthUser?.id !== userId) return;
+  cart = accountCart;
   updateCart();
 }
 
 function loadCartFromStorage() {
+  if (supabaseAuthUser) {
+    cart = [];
+    return;
+  }
   try {
-    const savedCart = JSON.parse(localStorage.getItem(CART_STORAGE_KEY) || "[]");
+    const savedCart = JSON.parse(localStorage.getItem(GUEST_CART_STORAGE_KEY) || "[]");
     cart = Array.isArray(savedCart) ? savedCart.map((item) => {
       const product = products.find((entry) => String(entry.id) === String(item.id));
       const variant = product?.variants?.find((entry) => String(entry.id) === String(item.variantId));

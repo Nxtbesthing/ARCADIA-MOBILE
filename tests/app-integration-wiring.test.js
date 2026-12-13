@@ -13,12 +13,12 @@ test('storefront wires secure auth, catalog provenance, persistent cart, checkou
   for (const integration of [
     "import { supabase, supabaseAuthState, supabaseConfiguration }",
     "import { canCheckoutCart, canPurchaseVariant, createPurchasableCartItem, isSupabaseUuid, resolveCatalogDisplay }",
-    "import { loadAndMergeAuthenticatedCart, syncAuthenticatedCartItem }",
+    "import { loadAuthenticatedCart as loadAuthenticatedCartFromSupabase, syncAuthenticatedCartItem }",
     "import {\n  loadArcadiaOrderItems,\n  placeArcadiaOrder,\n  sendArcadiaOrderNotification,\n  uploadArcadiaPaymentProof\n}",
     "import { repairStatusErrorMessage, submitRepairRequest }",
     'placeArcadiaOrder(supabase',
     'submitRepairRequest(supabase',
-    'loadAndMergeAuthenticatedCart(supabase'
+    'loadAuthenticatedCartFromSupabase(supabase'
   ]) {
     assert.ok(app.includes(integration), `Expected app integration: ${integration}`)
   }
@@ -29,6 +29,10 @@ test('storefront wires secure auth, catalog provenance, persistent cart, checkou
   assert.match(app, /normalizeWishlistIds\(savedWishlist, products\)/)
   assert.match(app, /loadAndMergeWishlist\(supabase, user\.id, wishlist, products\)/)
   assert.match(app, /setWishlistProduct\(supabase, supabaseAuthUser\.id/)
+  assert.match(app, /function saveCartToStorage\(\) \{\s*if \(supabaseAuthUser\) return;/)
+  assert.match(app, /localStorage\.setItem\(GUEST_CART_STORAGE_KEY/)
+  assert.match(app, /loadAuthenticatedCartFromSupabase\(supabase, userId, products\)/)
+  assert.doesNotMatch(app, /CART_STORAGE_KEY = "arcadia-cart"/)
 })
 
 test('storefront handles zero-review products and empty deals without dead controls', () => {
