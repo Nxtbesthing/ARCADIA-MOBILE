@@ -4,6 +4,14 @@ import { fetchStorefrontCatalog } from './src/storefront-data.js'
 import { listPublishedAnnouncements } from './src/announcements.js'
 import { restoreAuthSession } from './src/auth-state.js'
 import { escapeHtml } from './src/html-escape.js'
+import {
+  getEmailProviderUrl,
+  getEmailResendFeedback,
+  getOrderSuccessDetails,
+  getSignupConfirmationDetails,
+  getSignupResendCooldownSeconds,
+  SIGNUP_RESEND_COOLDOWN_SECONDS
+} from './src/success-notification-state.js'
 import { canCheckoutCart, canPurchaseVariant, createPurchasableCartItem, isSupabaseUuid, resolveCatalogDisplay } from './src/catalog-state.js'
 import { loadAndMergeAuthenticatedCart, syncAuthenticatedCartItem } from './src/cart-sync.js'
 import { loadAndMergeWishlist, normalizeWishlistIds, setWishlistProduct } from './src/wishlist-sync.js'
@@ -317,6 +325,7 @@ let customerActivation = null;
 let customerActivationUserId = null;
 let detailQuantity = 1;
 let selectedDetailVariantId = null;
+let activeSuccessModal = null;
 
 const CART_STORAGE_KEY = "arcadia-cart";
 const WISHLIST_STORAGE_KEY = "arcadia-wishlist";
@@ -581,6 +590,141 @@ function createResponsiveImageMarkup(src, alt, { width = 800, height = 600, load
   const effectiveHeight = height || Math.round(width * 0.75);
 
   return `<img src="${safeSrc}" alt="${safeAlt}" width="${width}" height="${effectiveHeight}" loading="${loading}" decoding="async"${fetchPriorityAttr}${sizesAttr} />`;
+}
+
+function showArcadiaSuccessModal(type, details) {
+  if (activeSuccessModal?.isConnected) return;
+
+  const isEmailConfirmation = type === "email-confirmation";
+  const emailUrl = isEmailConfirmation ? getEmailProviderUrl(details.email) : null;
+  const previousFocus = document.activeElement;
+  const previousBodyOverflow = document.body.style.overflow;
+  const modal = document.createElement("div");
+  modal.className = `arcadia-success-backdrop arcadia-success-${isEmailConfirmation ? "email" : "order"}`;
+  modal.innerHTML = `
+    <section class="arcadia-success-dialog" role="dialog" aria-modal="true" aria-labelledby="arcadia-success-title" aria-describedby="arcadia-success-message" tabindex="-1">
+      <button class="arcadia-success-close" type="button" aria-label="Close dialog" data-success-close>×</button>
+      <div class="arcadia-success-art" aria-hidden="true">
+        ${isEmailConfirmation
+          ? '<span class="arcadia-success-particle particle-one"></span><span class="arcadia-success-particle particle-two"></span><span class="arcadia-success-particle particle-three"></span><span class="arcadia-success-particle particle-four"></span><div class="arcadia-success-envelope"><span class="arcadia-envelope-letter"></span><span class="arcadia-envelope-flap"></span></div>'
+          : '<span class="arcadia-success-particle particle-one"></span><span class="arcadia-success-particle particle-two"></span><span class="arcadia-success-particle particle-three"></span><span class="arcadia-success-particle particle-four"></span><div class="arcadia-success-check"><svg viewBox="0 0 52 52" focusable="false"><path d="M14 27.5 22 35l17-19" /></svg></div>'}
+      </div>
+      <p class="arcadia-success-eyebrow">ARCADIA MOBILE</p>
+      <h2 id="arcadia-success-title">${isEmailConfirmation ? "CHECK YOUR EMAIL!" : "ORDER PLACED SUCCESSFULLY!"}</h2>
+      <p class="arcadia-success-message" id="arcadia-success-message">${isEmailConfirmation
+        ? "We've sent a verification link to your email address. Please check your inbox and confirm your account to continue."
+        : "Thank you for shopping with ARCADIA MOBILE. Your order has been received and is being processed."}</p>
+      ${isEmailConfirmation
+        ? `${emailUrl ? `<a class="primary-btn arcadia-success-action" href="${emailUrl}" target="_blank" rel="noopener noreferrer" data-success-dismiss>Open Email</a>` : ""}<button class="secondary-btn arcadia-success-action" type="button" data-resend-signup>Resend Email</button><p class="arcadia-success-status" data-success-status role="status" aria-live="polite"></p>`
+        : `<p class="arcadia-success-order-number">Order number <strong>${escapeHtml(details.orderNumber)}</strong></p><a class="primary-btn arcadia-success-action" href="#account" data-success-dismiss>VIEW MY ORDER</a><a class="secondary-btn arcadia-success-action" href="#products" data-success-dismiss>CONTINUE SHOPPING</a>`}
+    </section>
+  `;
+
+  const dialog = modal.querySelector(".arcadia-success-dialog");
+  let resendTimer = null;
+  const closeModal = () => {
+    if (!modal.isConnected) return;
+    if (resendTimer) window.clearInterval(resendTimer);
+    document.removeEventListener("keydown", onKeydown);
+    document.body.style.overflow = previousBodyOverflow;
+    modal.remove();
+    activeSuccessModal = null;
+    if (previousFocus?.isConnected) previousFocus.focus();
+  };
+  const onKeydown = (event) => {
+    if (event.key === "Escape") closeModal();
+  };
+
+  modal.addEventListener("click", (event) => {
+    if (event.target === modal) closeModal();
+  });
+  modal.querySelector("[data-success-close]").addEventListener("click", closeModal);
+  modal.querySelectorAll("a[data-success-dismiss]").forEach((action) => action.addEventListener("click", () => window.setTimeout(closeModal, 0)));
+  modal.querySelectorAll("button[data-success-dismiss]").forEach((action) => action.addEventListener("click", closeModal));
+  document.body.append(modal);
+  document.body.style.overflow = "hidden";
+  document.addEventListener("keydown", onKeydown);
+  activeSuccessModal = modal;
+  dialog.focus({ preventScroll: true });
+
+  if (isEmailConfirmation) {
+    const resendButton = modal.querySelector("[data-resend-signup]");
+    const status = modal.querySelector("[data-success-status]");
+    let resendPending = false;
+    let remainingSeconds = getSignupResendCooldownSeconds(details.sentAt);
+    const renderCooldown = () => {
+      if (!modal.isConnected) return;
+      resendButton.disabled = resendPending || remainingSeconds > 0;
+      resendButton.textContent = remainingSeconds > 0 ? `Resend Email (${remainingSeconds}s)` : "Resend Email";
+      if (remainingSeconds <= 0 && resendTimer) {
+        window.clearInterval(resendTimer);
+        resendTimer = null;
+      }
+    };
+    const startCooldown = (seconds) => {
+      if (resendTimer) window.clearInterval(resendTimer);
+      remainingSeconds = seconds;
+      renderCooldown();
+      if (remainingSeconds > 0) {
+        resendTimer = window.setInterval(() => {
+          remainingSeconds -= 1;
+          renderCooldown();
+        }, 1000);
+      }
+    };
+
+    resendButton.addEventListener("click", async () => {
+      if (resendPending || remainingSeconds > 0) return;
+      resendPending = true;
+      resendButton.disabled = true;
+      resendButton.textContent = "Sending…";
+      status.textContent = "";
+      try {
+        const { error } = await supabase.auth.resend({
+          type: "signup",
+          email: details.email,
+          options: { emailRedirectTo: `${window.location.origin}/#account` }
+        });
+        if (error) {
+          const feedback = getEmailResendFeedback(error);
+          status.textContent = feedback.message;
+          if (feedback.rateLimited) startCooldown(SIGNUP_RESEND_COOLDOWN_SECONDS);
+          else {
+            resendButton.disabled = false;
+            resendButton.textContent = "Resend Email";
+          }
+          return;
+        }
+        status.textContent = "A new verification email has been sent.";
+        startCooldown(SIGNUP_RESEND_COOLDOWN_SECONDS);
+      } catch (error) {
+        const feedback = getEmailResendFeedback(error);
+        status.textContent = feedback.message;
+        if (feedback.rateLimited) startCooldown(SIGNUP_RESEND_COOLDOWN_SECONDS);
+        else {
+          resendButton.disabled = false;
+          resendButton.textContent = "Resend Email";
+        }
+      } finally {
+        resendPending = false;
+        renderCooldown();
+      }
+    });
+
+    if (remainingSeconds > 0) {
+      startCooldown(remainingSeconds);
+    } else {
+      renderCooldown();
+    }
+  }
+}
+
+function showEmailConfirmationModal(details) {
+  showArcadiaSuccessModal("email-confirmation", details);
+}
+
+function showOrderSuccessModal(orderNumber) {
+  showArcadiaSuccessModal("order", { orderNumber });
 }
 
 function enhancePasswordInputs(container) {
@@ -1570,6 +1714,9 @@ function renderAccountPage() {
     if (validationError) { message.textContent = validationError; return; }
     const fullName = String(formData.get("fullName")).trim();
     const phone = String(formData.get("phone")).trim();
+    const submitButton = event.currentTarget.querySelector('button[type="submit"]');
+    if (submitButton.disabled) return;
+    submitButton.disabled = true;
     try {
       const { data, error } = await supabase.auth.signUp({
         email: String(formData.get("email")).trim().toLowerCase(),
@@ -1577,8 +1724,15 @@ function renderAccountPage() {
         options: { data: { full_name: fullName, phone } }
       });
       if (error) throw error;
+      const confirmationDetails = getSignupConfirmationDetails(data, error);
+      if (confirmationDetails) {
+        showEmailConfirmationModal(confirmationDetails);
+        submitButton.disabled = false;
+        return;
+      }
       if (!data.session) {
-        message.textContent = "Check your email to confirm your account before signing in.";
+        message.textContent = "We could not confirm whether a verification email was sent. Try signing in or use password recovery.";
+        submitButton.disabled = false;
         return;
       }
       supabaseAuthState.setSession(data.session, "SIGNED_IN");
@@ -1586,6 +1740,7 @@ function renderAccountPage() {
       await activateCustomerSession(data.user);
       renderAccountPage();
     } catch (error) {
+      submitButton.disabled = false;
       message.textContent = error.message || "Account creation failed.";
     }
   });
@@ -2115,6 +2270,8 @@ function renderCheckoutPage() {
         itemsError: "",
         notificationError: ""
       };
+      const orderSuccess = getOrderSuccessDetails(data);
+      if (orderSuccess) showOrderSuccessModal(orderSuccess.orderNumber);
       try {
         order.items = await loadArcadiaOrderItems(supabase, data.id);
       } catch (itemsError) {
