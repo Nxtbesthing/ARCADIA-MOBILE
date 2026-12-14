@@ -14,6 +14,7 @@ import {
 } from './src/success-notification-state.js'
 import { canCheckoutCart, canPurchaseVariant, createPurchasableCartItem, isSupabaseUuid, resolveCatalogDisplay } from './src/catalog-state.js'
 import { loadAuthenticatedCart as loadAuthenticatedCartFromSupabase, syncAuthenticatedCartItem } from './src/cart-sync.js'
+import { GUEST_CART_STORAGE_KEY, loadGuestCart } from './src/guest-cart-storage.js'
 import { loadAndMergeWishlist, normalizeWishlistIds, setWishlistProduct } from './src/wishlist-sync.js'
 import {
   loadArcadiaOrderItems,
@@ -323,11 +324,11 @@ let authStateUnsubscribe = null;
 let customerLoadedUserId = null;
 let customerActivation = null;
 let customerActivationUserId = null;
+let allowLegacyGuestCartMigration = false;
 let detailQuantity = 1;
 let selectedDetailVariantId = null;
 let activeSuccessModal = null;
 
-const GUEST_CART_STORAGE_KEY = "arcadia-guest-cart";
 const WISHLIST_STORAGE_KEY = "arcadia-wishlist";
 const CUSTOMER_STORAGE_KEY = "arcadia-customer";
 const PRODUCT_STORAGE_KEY = "arcadia-admin-products";
@@ -1796,7 +1797,6 @@ function renderAccountPage() {
 function getCheckoutPaymentMarkup() {
   return `
     <div class="payment-option payment-option-primary"><span><strong>Bank transfer only</strong><small>Payment remains pending until Arcadia verifies the transfer.</small></span></div>
-    <div class="payment-option"><span><strong>OPay</strong><small>Account: 8020376702 | Name: Oliver Latnie</small></span></div>
     <div class="payment-option"><span><strong>Moniepoint</strong><small>Account: 8020376702 | Name: Oliver Buenyen</small></span></div>
   `;
 }
@@ -1868,9 +1868,8 @@ function renderOrderConfirmation(order) {
         ${order.items.length ? `<ul>${order.items.map((item) => `<li><span><strong>${escapeHtml(item.product_name)}</strong><small>${escapeHtml(item.variant_description || "")} · ${escapeHtml(item.sku)} × ${Number(item.quantity)}</small></span><strong>${formatCurrency(item.line_total)}</strong></li>`).join("")}</ul>` : '<p>Order items are not available in this receipt.</p>'}
         <div class="receipt-total"><span>Total due</span><strong>${formatCurrency(order.total)}</strong></div>
       </div>
-      <p class="confirmation-note">Transfer the exact amount to either account. Your order remains pending until Arcadia verifies payment.</p>
+      <p class="confirmation-note">Transfer the exact amount to the account below. Your order remains pending until Arcadia verifies payment.</p>
       <div class="confirmation-details">
-        <div><span>OPay</span><strong>8020376702 · Oliver Latnie</strong></div>
         <div><span>Moniepoint</span><strong>8020376702 · Oliver Buenyen</strong></div>
       </div>
       <section class="receipt-proof" aria-labelledby="payment-proof-title">
@@ -2228,28 +2227,6 @@ function renderCheckoutPage() {
       message.append(" ", link);
       return;
     }
-    // TEMP checkout diagnostic: remove after collecting the failing cart state.
-    const checkoutItemDiagnostics = cart.map((item) => {
-      const product = products.find((entry) => String(entry.id) === String(item?.id));
-      const variant = product?.variants?.find((entry) => String(entry.id) === String(item?.variantId));
-      return {
-        productId: item?.id,
-        variantId: item?.variantId,
-        matchesCurrentLiveProductAndVariant: Boolean(product && variant),
-        cartItemProvenanceAndUuidPass: canPurchaseVariant(item, {
-          id: item?.variantId,
-          catalogSource: item?.catalogSource,
-          previewOnly: item?.previewOnly
-        }),
-        liveProductVariantProvenanceAndUuidPass: canPurchaseVariant(product, variant)
-      };
-    });
-    console.info("[TEMP checkout diagnostic]", {
-      supabaseClientExists: Boolean(supabase),
-      cartEmpty: cart.length === 0,
-      items: checkoutItemDiagnostics,
-      canCheckoutCart: canCheckoutCart(cart, products)
-    });
     if (!supabase || !canCheckoutCart(cart, products)) {
       message.textContent = "Your cart contains products that are not available for purchase. Refresh the catalog and try again.";
       return;
@@ -2752,19 +2729,14 @@ async function loadAuthenticatedCartForUser(userId = supabaseAuthUser?.id) {
 }
 
 function loadCartFromStorage() {
-  if (supabaseAuthUser) {
-    cart = [];
-    return;
-  }
   try {
-    const savedCart = JSON.parse(localStorage.getItem(GUEST_CART_STORAGE_KEY) || "[]");
-    cart = Array.isArray(savedCart) ? savedCart.map((item) => {
-      const product = products.find((entry) => String(entry.id) === String(item.id));
-      const variant = product?.variants?.find((entry) => String(entry.id) === String(item.variantId));
-      return createPurchasableCartItem(product, variant, Number(item.quantity) || 1);
-    }).filter(Boolean) : [];
+    cart = loadGuestCart(localStorage, products, {
+      isAuthenticated: Boolean(supabaseAuthUser),
+      allowLegacyMigration: allowLegacyGuestCartMigration
+    });
   } catch (error) {
     cart = [];
+    console.error("Could not load the guest cart from local storage.", error);
   }
 }
 
@@ -2960,17 +2932,19 @@ async function initializeApp() {
     storefrontLoadError = catalogView.message;
     renderCategoryFilters();
     loadWishlistFromStorage();
-    loadCartFromStorage();
     if (supabase) {
       const restored = await restoreAuthSession(supabase);
       if (!restored.restored) throw new Error("Your sign-in session could not be restored. Please sign in again.");
       supabaseAuthUser = restored.session?.user || null;
+      allowLegacyGuestCartMigration = !supabaseAuthUser;
+      loadCartFromStorage();
       supabaseAuthState.setSession(restored.session, "SESSION_RESTORED");
       authStateUnsubscribe?.();
       authStateUnsubscribe = supabaseAuthState.subscribe((event, session) => {
         const nextUser = session?.user || null;
         const changedUser = nextUser?.id !== supabaseAuthUser?.id;
         supabaseAuthUser = nextUser;
+        if (changedUser) allowLegacyGuestCartMigration = false;
         if (!changedUser || event === "CURRENT_SESSION") return;
         if (!nextUser) {
           customerLoadedUserId = null;
@@ -2997,6 +2971,7 @@ async function initializeApp() {
     } else {
       customer = null;
       supabaseAuthUser = null;
+      loadCartFromStorage();
     }
     enforceAuthorizedAdminAccess();
     syncAdminButtonState();

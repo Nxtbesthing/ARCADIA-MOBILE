@@ -8,6 +8,8 @@ const workflows = await readFile(new URL('../src/admin-workflows.js', import.met
 const schema = await readFile(new URL('../supabase/migrations/20260930000000_initial_schema.sql', import.meta.url), 'utf8')
 const storagePolicies = await readFile(new URL('../supabase/migrations/20261001220000_production_foundation.sql', import.meta.url), 'utf8')
 const imageOrderingMigration = await readFile(new URL('../supabase/migrations/20261104101046_admin_reorder_product_images.sql', import.meta.url), 'utf8')
+const deploymentHeaders = await readFile(new URL('../public/_headers', import.meta.url), 'utf8')
+const viteConfig = await readFile(new URL('../vite.config.js', import.meta.url), 'utf8')
 
 test('storefront wires secure auth, catalog provenance, persistent cart, checkout, and repairs', () => {
   for (const integration of [
@@ -32,6 +34,9 @@ test('storefront wires secure auth, catalog provenance, persistent cart, checkou
   assert.match(app, /function saveCartToStorage\(\) \{\s*if \(supabaseAuthUser\) return;/)
   assert.match(app, /localStorage\.setItem\(GUEST_CART_STORAGE_KEY/)
   assert.match(app, /loadAuthenticatedCartFromSupabase\(supabase, userId, products\)/)
+  assert.match(app, /allowLegacyGuestCartMigration = !supabaseAuthUser/)
+  assert.match(app, /if \(changedUser\) allowLegacyGuestCartMigration = false/)
+  assert.match(app, /loadGuestCart\(localStorage, products, \{\s*isAuthenticated: Boolean\(supabaseAuthUser\),\s*allowLegacyMigration: allowLegacyGuestCartMigration\s*\}\)/)
   assert.doesNotMatch(app, /CART_STORAGE_KEY = "arcadia-cart"/)
 })
 
@@ -39,6 +44,20 @@ test('storefront handles zero-review products and empty deals without dead contr
   assert.match(app, /rating-unavailable.*No reviews yet/)
   assert.match(app, /dealGrid\.innerHTML = deals \|\| '<p class="deal-empty">No current offers are available\.<\/p>'/)
   assert.doesNotMatch(app, /class="secondary-btn review-btn"/)
+})
+
+test('deployment CSP permits public Supabase product images', () => {
+  assert.match(viteConfig, /outDir:\s*'dist'/)
+  assert.match(deploymentHeaders, /^\/\*$/m)
+  assert.match(deploymentHeaders, /img-src[^;\n]*https:\/\/[a-z0-9-]+\.supabase\.co/)
+  assert.match(deploymentHeaders, /media-src[^;\n]*https:\/\/[a-z0-9-]+\.supabase\.co/)
+  assert.match(deploymentHeaders, /connect-src[^;\n]*https:\/\/[a-z0-9-]+\.supabase\.co[^;\n]*https:\/\/api\.paystack\.co/)
+  assert.match(deploymentHeaders, /script-src 'self' https:\/\/js\.paystack\.co/)
+  assert.match(deploymentHeaders, /Referrer-Policy: strict-origin-when-cross-origin/)
+  assert.match(deploymentHeaders, /X-Content-Type-Options: nosniff/)
+  assert.match(deploymentHeaders, /X-Frame-Options: DENY/)
+  assert.match(deploymentHeaders, /Permissions-Policy: camera=\(\), microphone=\(\), geolocation=\(\)/)
+  assert.match(deploymentHeaders, /Strict-Transport-Security: max-age=31536000; includeSubDomains; preload/)
 })
 
 test('admin inventory reads the live master color mappings used to validate variants', () => {
