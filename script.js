@@ -22,6 +22,7 @@ import {
   sendArcadiaOrderNotification,
   uploadArcadiaPaymentProof
 } from './src/orders.js'
+import { buildWhatsAppOrderShareUrl } from './src/order-sharing.js'
 import { repairStatusErrorMessage, submitRepairRequest } from './src/repair-requests.js'
 import { normalizePricing } from './src/storefront-pricing.js'
 import { getIphoneColors, iphoneCatalog, iphoneModels, isValidIphoneVariant } from "./src/iphone-catalog.js";
@@ -1839,17 +1840,7 @@ function loadOrdersFromStorage() {
 }
 
 function renderOrderConfirmation(order) {
-  const receiptText = [
-    "ARCADIA MOBILE RECEIPT",
-    `Order: ${order.orderNumber}`,
-    ...order.items.map((item) => `${item.product_name} ${item.variant_description || ""} · ${item.sku} × ${item.quantity} · ${formatCurrency(item.line_total)}`),
-    `Total: ${formatCurrency(order.total)}`,
-    `Payment: ${order.paymentStatus === "pending" ? "Pending Payment" : order.paymentStatus}`,
-    `Status: ${order.status}`,
-    `Customer: ${order.customer.name}`
-  ].join("\n");
-  const whatsappNumber = "2348020376702";
-  const whatsappUrl = `https://wa.me/${whatsappNumber}?text=${encodeURIComponent(receiptText)}`;
+  const whatsappUrl = buildWhatsAppOrderShareUrl(order);
 
   checkoutPage.innerHTML = `
     <div class="container confirmation-shell">
@@ -1879,7 +1870,7 @@ function renderOrderConfirmation(order) {
       </section>
       ${order.notificationError ? `<p class="form-message" data-order-email-message role="alert">${escapeHtml(order.notificationError)} Your order is saved and remains pending.</p><button class="secondary-btn" type="button" data-retry-order-email>RETRY EMAIL NOTIFICATION</button>` : '<p class="form-message" role="status">Order notification email sent to Arcadia.</p>'}
       <div class="confirmation-actions">
-        <a class="primary-btn" href="${whatsappUrl}" target="_blank" rel="noopener noreferrer">SEND ORDER VIA WHATSAPP</a>
+        <a class="primary-btn whatsapp-share-btn" href="${escapeHtml(whatsappUrl)}" target="_blank" rel="noopener noreferrer">SHARE ORDER VIA WHATSAPP</a>
         <a class="primary-btn" href="#account">VIEW MY ORDERS</a>
         <a class="secondary-btn" href="#products">CONTINUE SHOPPING</a>
       </div>
@@ -2257,6 +2248,11 @@ function renderCheckoutPage() {
         paymentMethod: "Bank transfer",
         total: Number(data.grand_total),
         customer: { name: String(formData.get("name") || "").trim(), email: supabaseAuthUser.email },
+        whatsappItems: cart.map((item) => ({ name: item.name, quantity: item.quantity })),
+        deliveryMethod: String(formData.get("fulfillment") || ""),
+        deliveryState: String(formData.get("state") || ""),
+        deliveryCity: String(formData.get("city") || ""),
+        deliveryAddress: String(formData.get("address") || ""),
         items: [],
         itemsError: "",
         notificationError: ""
